@@ -1,0 +1,5 @@
+{
+  "name": "TTS Audio Player",
+  "description": "A production-ready application to convert text into high-quality speech playback. Upload a text file, select a voice, and use the integrated player to listen to the audio. This tool utilizes the browser's native text-to-speech engine for a seamless experience.",
+  "requestFramePermissions": []
+}
