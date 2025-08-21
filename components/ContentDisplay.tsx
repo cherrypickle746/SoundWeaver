@@ -20,6 +20,8 @@ export const ContentDisplay: React.FC<ContentDisplayProps> = ({ fileName, textCo
     setSelectedVoiceURI,
     playbackState,
     isPreviewing,
+    isPreparing,
+    isPlaybackReady,
     error,
     controls,
   } = useSpeechSynthesis(textContent);
@@ -47,11 +49,14 @@ export const ContentDisplay: React.FC<ContentDisplayProps> = ({ fileName, textCo
         setSelectedVoiceURI={setSelectedVoiceURI}
         onPreview={controls.preview}
         isPreviewing={isPreviewing}
-        isBusy={playbackState !== 'stopped' || isPreviewing}
+        isBusy={playbackState !== 'stopped' || isPreviewing || isPreparing}
       />
 
       <PlaybackControls
         playbackState={playbackState}
+        isPreparing={isPreparing}
+        isPlaybackReady={isPlaybackReady}
+        onPrepare={controls.prepare}
         onPlay={controls.play}
         onPause={controls.pause}
         onResume={controls.resume}

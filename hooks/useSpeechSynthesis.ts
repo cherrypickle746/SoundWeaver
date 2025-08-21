@@ -4,6 +4,7 @@ import { chunkText } from '../services/ttsService';
 export type PlaybackState = 'stopped' | 'playing' | 'paused';
 
 interface SpeechSynthesisControls {
+  prepare: () => void;
   play: () => void;
   pause: () => void;
   resume: () => void;
@@ -21,19 +22,19 @@ export const useSpeechSynthesis = (textContent: string) => {
   const [selectedVoiceURI, setSelectedVoiceURI] = useState<string | null>(null);
   const [playbackState, setPlaybackState] = useState<PlaybackState>('stopped');
   const [isPreviewing, setIsPreviewing] = useState<boolean>(false);
+  const [isPreparing, setIsPreparing] = useState<boolean>(false);
+  const [isPlaybackReady, setIsPlaybackReady] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const utteranceQueue = useRef<SpeechSynthesisUtterance[]>([]);
   const currentUtteranceIndex = useRef(0);
   const wakeLockInterval = useRef<number | null>(null);
 
-  // 使用 ref 来追踪最新的播放状态，以便在 interval 的闭包中访问
   const playbackStateRef = useRef(playbackState);
   useEffect(() => {
     playbackStateRef.current = playbackState;
   }, [playbackState]);
 
-  // “唤醒锁”：防止浏览器在后台暂停语音
   const stopWakeLock = useCallback(() => {
     if (wakeLockInterval.current) {
       clearInterval(wakeLockInterval.current);
@@ -42,26 +43,18 @@ export const useSpeechSynthesis = (textContent: string) => {
   }, []);
   
   const startWakeLock = useCallback(() => {
-    stopWakeLock(); // 先清除旧的，防止多个定时器运行
+    stopWakeLock();
     wakeLockInterval.current = window.setInterval(() => {
-      const synthesis = window.speechSynthesis;
-      if (synthesis.speaking) {
-        // 如果正在播放，一个温和的 resume() 调用可以作为“保活”信号。
-        // 如果没有被暂停，这个调用是无害的。
-        synthesis.resume();
+      if (window.speechSynthesis.speaking) {
+        window.speechSynthesis.resume();
       } else if (playbackStateRef.current === 'playing') {
-        // 如果我们的状态是“播放中”，但浏览器语音引擎却“沉默”了，
-        // 说明它可能被浏览器在后台暂停了。
-        // 再次调用 resume() 尝试唤醒它。
-        synthesis.resume();
+        window.speechSynthesis.resume();
       } else {
-        // 如果不是在播放状态，我们就不需要这个定时器了。
         stopWakeLock();
       }
-    }, 5000); // 每5秒检查一次，这是一个比较安全且有效的频率。
+    }, 5000);
   }, [stopWakeLock]);
 
-  // 加载并设置声音列表
   useEffect(() => {
     const loadVoices = () => {
       const availableVoices = window.speechSynthesis.getVoices();
@@ -83,7 +76,6 @@ export const useSpeechSynthesis = (textContent: string) => {
     window.speechSynthesis.onvoiceschanged = loadVoices;
     loadVoices();
 
-    // 组件卸载时清理
     return () => {
       window.speechSynthesis.onvoiceschanged = null;
       if (window.speechSynthesis) {
@@ -93,71 +85,78 @@ export const useSpeechSynthesis = (textContent: string) => {
     };
   }, [selectedVoiceURI, stopWakeLock]);
 
+  const handleSpeechEnd = useCallback(() => {
+    setPlaybackState('stopped');
+    stopWakeLock();
+  }, [stopWakeLock]);
 
-  const createUtterances = useCallback((text: string, onEnd: () => void, onError: (e: SpeechSynthesisErrorEvent) => void) => {
+  const handleSpeechError = useCallback((event: SpeechSynthesisErrorEvent) => {
+    if (event.error !== 'interrupted' && event.error !== 'canceled') {
+      setError(`语音合成错误: ${event.error}`);
+    }
+    handleSpeechEnd();
+  }, [handleSpeechEnd]);
+
+  const createUtterances = useCallback((text: string) => {
     const chunks = chunkText(text);
     const selectedVoice = voices.find(v => v.voiceURI === selectedVoiceURI);
 
-    return chunks.map((chunk, index) => {
+    return chunks.map((chunk) => {
         const utterance = new SpeechSynthesisUtterance(chunk);
         if (selectedVoice) {
             utterance.voice = selectedVoice;
         }
-        utterance.onend = () => {
-            currentUtteranceIndex.current++;
-            if (currentUtteranceIndex.current < utteranceQueue.current.length) {
-                window.speechSynthesis.speak(utteranceQueue.current[currentUtteranceIndex.current]);
-            } else {
-                onEnd();
-            }
-        };
-        utterance.onerror = onError;
+        utterance.onerror = handleSpeechError;
         return utterance;
     });
-  }, [voices, selectedVoiceURI]);
+  }, [voices, selectedVoiceURI, handleSpeechError]);
 
-  const playSpeech = useCallback((text: string, durationLimit?: number) => {
-    if (!text) return;
-
-    setError(null);
-    window.speechSynthesis.cancel();
-    
-    let timeoutId: number | null = null;
-    
-    const handleEnd = () => {
-        if(timeoutId) clearTimeout(timeoutId);
-        setPlaybackState('stopped');
-        setIsPreviewing(false);
-        stopWakeLock();
-    };
-
-    const handleError = (event: SpeechSynthesisErrorEvent) => {
-        if (event.error !== 'interrupted' && event.error !== 'canceled') {
-            setError(`语音合成错误: ${event.error}`);
-        }
-        handleEnd();
-    };
-
-    currentUtteranceIndex.current = 0;
-    utteranceQueue.current = createUtterances(text, handleEnd, handleError);
-
-    if (utteranceQueue.current.length > 0) {
-        window.speechSynthesis.speak(utteranceQueue.current[0]);
-        startWakeLock();
-        if (durationLimit) {
-            timeoutId = window.setTimeout(() => {
-                window.speechSynthesis.cancel();
-            }, durationLimit * 1000);
-        }
-    } else {
-        handleEnd();
-    }
-  }, [createUtterances, startWakeLock, stopWakeLock]);
-  
   const controls: SpeechSynthesisControls = {
+    prepare: async () => {
+        setIsPreparing(true);
+        setIsPlaybackReady(false);
+        setError(null);
+        window.speechSynthesis.cancel();
+
+        // 1. Warm-up the speech engine
+        try {
+            const warmup = new SpeechSynthesisUtterance(' ');
+            warmup.volume = 0;
+            await new Promise<void>((resolve) => {
+                warmup.onend = () => resolve();
+                warmup.onerror = (e) => {
+                    console.warn('Speech synthesis warm-up failed.', e);
+                    resolve();
+                };
+                window.speechSynthesis.speak(warmup);
+            });
+        } catch (e) {
+            console.error("Error during warm-up", e);
+        }
+
+        // 2. Prepare utterance queue
+        currentUtteranceIndex.current = 0;
+        const utterances = createUtterances(textContent);
+        utterances.forEach(utterance => {
+            utterance.onend = () => {
+                currentUtteranceIndex.current++;
+                if (currentUtteranceIndex.current < utteranceQueue.current.length) {
+                    window.speechSynthesis.speak(utteranceQueue.current[currentUtteranceIndex.current]);
+                } else {
+                    handleSpeechEnd();
+                }
+            };
+        });
+        utteranceQueue.current = utterances;
+
+        setIsPlaybackReady(true);
+        setIsPreparing(false);
+    },
     play: () => {
-      setPlaybackState('playing');
-      playSpeech(textContent);
+        if (!isPlaybackReady || utteranceQueue.current.length === 0) return;
+        setPlaybackState('playing');
+        window.speechSynthesis.speak(utteranceQueue.current[currentUtteranceIndex.current]);
+        startWakeLock();
     },
     pause: () => {
       window.speechSynthesis.pause();
@@ -172,12 +171,57 @@ export const useSpeechSynthesis = (textContent: string) => {
     stop: () => {
       window.speechSynthesis.cancel();
       setPlaybackState('stopped');
+      setIsPlaybackReady(false); // Force re-preparation
       stopWakeLock();
     },
     preview: () => {
       setIsPreviewing(true);
-      setPlaybackState('playing'); // technically it is playing
-      playSpeech(textContent, 20); // 20-second limit
+      setPlaybackState('playing');
+      window.speechSynthesis.cancel();
+      setIsPlaybackReady(false); // Preview invalidates main preparation
+      
+      let timeoutId: number | null = null;
+      
+      const onPreviewEnd = () => {
+        if(timeoutId) clearTimeout(timeoutId);
+        setPlaybackState('stopped');
+        setIsPreviewing(false);
+        stopWakeLock();
+      };
+      
+      const onPreviewError = (event: SpeechSynthesisErrorEvent) => {
+          if (event.error !== 'interrupted' && event.error !== 'canceled') {
+              setError(`语音合成错误: ${event.error}`);
+          }
+          onPreviewEnd();
+      };
+
+      const utterances = createUtterances(textContent);
+      let previewIndex = 0;
+      
+      const speakNextPreviewChunk = () => {
+        if (previewIndex < utterances.length) {
+            const u = utterances[previewIndex];
+            u.onerror = onPreviewError;
+            u.onend = () => {
+                previewIndex++;
+                speakNextPreviewChunk();
+            };
+            window.speechSynthesis.speak(u);
+        } else {
+            onPreviewEnd();
+        }
+      };
+
+      if (utterances.length > 0) {
+        speakNextPreviewChunk();
+        startWakeLock();
+        timeoutId = window.setTimeout(() => {
+            window.speechSynthesis.cancel();
+        }, 20000); // 20-second limit
+      } else {
+        onPreviewEnd();
+      }
     },
   };
 
@@ -187,6 +231,8 @@ export const useSpeechSynthesis = (textContent: string) => {
     setSelectedVoiceURI,
     playbackState,
     isPreviewing,
+    isPreparing,
+    isPlaybackReady,
     error,
     controls,
   };
